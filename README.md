@@ -136,6 +136,27 @@ tracks the first clause's length. Mitigations (short lead clause, warm start,
 200 ms browser buffer) are in place; the structural fix is a streaming talker that
 emits audio from the thinker's own hidden states, which is future work.
 
+### Latency work (RTX 5090)
+
+Changes in this tree (the table above predates them; re-measure with
+`bash scripts/bench_5090.sh` while the server is stopped):
+
+| Area | Change | Switch (default) |
+| --- | --- | --- |
+| TTS | Code predictor (15 tokens per 80 ms frame) runs as one CUDA graph instead of a Hugging Face `generate()` per frame; greedy self-check at start-up, automatic fallback | `AIDEN_TTS_FAST=graph` (`eager`, `off`) |
+| TTS | A barge-in or Stop aborts the in-flight synthesis within one frame | always |
+| First audio | First chunk is a ~6-word lead-in (or an earlier comma) in browser and avatar mode | `AIDEN_LEAD_WORDS=6` (`0` = off) |
+| Thinker | LoRA merged into the base weights if probe outputs are identical | `AIDEN_MERGE_LORA=1` (`0`, `force`) |
+| Thinker | Prefill computes logits for the last position only | always |
+| Thinker | Decoding pauses while TTS is busy and ≥2 clauses are queued | `AIDEN_THINKER_YIELD=2` (`0` = off) |
+| Thinker | flash-linear-attention installed for Qwen3.5's linear-attention layers | `AIDEN_FAST_KERNELS=1` at install; `AIDEN_DISABLE_FAST_KERNELS=1` at run time |
+| Barge-in | Overlap checks every 0.2 s of speech; a clear partial transcript stops Aiden without waiting for a prosody YIELD; echo and backchannels never do | — |
+| Browser | Up to 3 clauses synthesised ahead of playback | `AIDEN_TTS_AHEAD=3` |
+
+Existing installs: `.venv-thinker/bin/pip install -c <(echo torch==2.8.0) flash-linear-attention`.
+Logs: `BRAIN_READY` shows `fla`, `lora`, `logits_to_keep`; `VOICE_READY` shows `tts_fast`;
+each turn prints `[thinker] … decode_p50=…ms/tok` and `[speak …] rtf=…`.
+
 ## Validation
 
 | Gate | Result |

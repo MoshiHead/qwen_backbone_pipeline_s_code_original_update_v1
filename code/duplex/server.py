@@ -4,12 +4,21 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import importlib.util
 import json
 import os
 import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
+
+# Qwen3.5's linear-attention layers use flash-linear-attention / causal-conv1d when they
+# are importable and otherwise a much slower reference PyTorch path. The choice is made
+# when transformers imports the model module, so a kill switch must act before that.
+if os.environ.get('AIDEN_DISABLE_FAST_KERNELS') == '1':
+    sys.modules['fla'] = None
+    sys.modules['causal_conv1d'] = None
 
 import numpy as np
 import torch
@@ -33,7 +42,7 @@ from eval_stage2_tf import load_all                       # noqa: E402
 from stage1_data import PROSODY                          # noqa: E402
 from stage2_data import CTRL_TOKENS                      # noqa: E402
 from train_stage2 import embed                           # noqa: E402
-from live_session import Demo, PublicSpeech              # noqa: E402
+from live_session import Demo, LEAD_WORDS, PublicSpeech  # noqa: E402
 from tavily_search import TavilySearch, WEB_SEARCH         # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -77,7 +86,21 @@ class Brain:
         self.act_norm.eval()
         self.eos = self.tok.convert_tokens_to_ids('<|im_end|>')
         self.lock = threading.Lock()
+        self.keep = {}
         self.warm()
+        self.info = {'model_type': getattr(self.model.config, 'model_type', '?'),
+                     'fla': self._importable('fla'),
+                     'causal_conv1d': self._importable('causal_conv1d'),
+                     'logits_to_keep': bool(self.keep)}
+        self.info['lora'] = self._merge_lora()
+        self.warm()
+
+    @staticmethod
+    def _importable(name):
+        try:
+            return sys.modules.get(name, 0) is not None and importlib.util.find_spec(name) is not None
+        except (ImportError, ValueError):
+            return False
 
     def warm(self):
         """One short forward + decode step so the first real turn has no cold path."""
@@ -86,12 +109,81 @@ class Brain:
             ids = self.tok('hi', add_special_tokens=False)['input_ids']
             emb = self.model.get_input_embeddings()(
                 torch.tensor([ids], device='cuda'))
-            out = self.model(inputs_embeds=emb, use_cache=True, output_hidden_states=True)
+            try:
+                # Prefill only needs the last position's logits; the full-vocab head
+                # over a 700-token prompt is wasted work on every turn and floor check.
+                out = self.model(inputs_embeds=emb, use_cache=True, output_hidden_states=True,
+                                 logits_to_keep=1)
+                self.keep = {'logits_to_keep': 1}
+            except TypeError:
+                out = self.model(inputs_embeds=emb, use_cache=True, output_hidden_states=True)
+                self.keep = {}
             nxt = out.logits[:, -1].argmax(-1, keepdim=True)
             self.model(input_ids=nxt, past_key_values=out.past_key_values,
                        use_cache=True)
             torch.cuda.synchronize()
         self.warm_ms = round((time.time() - t0) * 1000, 1)
+
+    # ---------------- LoRA merge (fewer kernels per decode step)
+    def _probe(self, sess, steps=24):
+        """Control decision plus a short greedy continuation: the merge acceptance test."""
+        with torch.no_grad():
+            ids, pos, vecs = self.build(sess)
+            batch = {'input_ids': torch.tensor([ids], device='cuda'),
+                     'pos': torch.tensor(pos, device='cuda', dtype=torch.long),
+                     'vecs': torch.from_numpy(vecs).cuda(), 'ctrl_pos': None, 'ctrl_lab': None}
+            emb = embed(self.model, self.proj, self.bias, self.ctrl_emb, batch, self.vocab)
+            out = self.model(inputs_embeds=emb, use_cache=True, output_hidden_states=True,
+                             **self.keep)
+            hs = out.hidden_states[-1][0, -1].float()
+            ctrl = int(self.ctrl_out(self.ctrl_norm(hs)).argmax(-1))
+            o = self.model(inputs_embeds=self.ctrl_emb[CTRL_TOKENS.index('<|respond|>')]
+                           .view(1, 1, -1).to(emb.dtype),
+                           past_key_values=out.past_key_values, use_cache=True)
+            tokens = []
+            for _ in range(steps):
+                nxt = o.logits[:, -1].argmax(-1, keepdim=True)
+                tokens.append(int(nxt))
+                if tokens[-1] == self.eos:
+                    break
+                o = self.model(input_ids=nxt, past_key_values=o.past_key_values, use_cache=True)
+            return ctrl, tokens
+
+    def _merge_lora(self):
+        """Fold the LoRA deltas into the base weights, but only if behaviour is unchanged.
+
+        Unmerged PEFT adds two small matmuls, a scale and an add (plus Python dispatch) to
+        every adapted projection on every decode step. Merging in BF16 rounds W + BA once,
+        so it is accepted only if control decisions and greedy continuations on probe
+        prompts are identical. AIDEN_MERGE_LORA=0 disables, =force skips the check.
+        """
+        mode = os.environ.get('AIDEN_MERGE_LORA', '1')
+        if mode == '0' or not hasattr(self.model, 'merge_adapter'):
+            return 'unmerged'
+        probes = [SimpleNamespace(events=[{'text': t}], history=[], played='', tools_ctx=[],
+                                  available_tools=tools)
+                  for t, tools in (('Tell me a little about the history of the Eiffel Tower.', []),
+                                   ("What's the weather in Berlin tomorrow?", None),
+                                   ('What is 15 percent of 80?', None))]
+        try:
+            before = [self._probe(p) for p in probes]
+            self.model.merge_adapter()
+            after = [self._probe(p) for p in probes]
+            if before != after and mode != 'force':
+                self.model.unmerge_adapter()
+                diff = sum(a != b for a, b in zip(before, after))
+                print(f'LORA_MERGE rejected: {diff}/{len(probes)} probe outputs changed', flush=True)
+                return 'unmerged (probe mismatch)'
+            self.model = self.model.unload()  # weights stay merged; PEFT wrappers removed
+            return 'merged'
+        except Exception as exc:  # never block start-up on an optimisation
+            print(f'LORA_MERGE skipped: {exc!r}', flush=True)
+            try:
+                if getattr(self.model, 'merged', False) or hasattr(self.model, 'unmerge_adapter'):
+                    self.model.unmerge_adapter()
+            except Exception:
+                pass
+            return 'unmerged (error)'
 
     # ---------------- prompt construction (mirrors stage2_data.build_item)
     def build(self, sess):
@@ -165,14 +257,20 @@ class Brain:
                      'ctrl_pos': None, 'ctrl_lab': None}
             emb = embed(self.model, self.proj, self.bias, self.ctrl_emb, batch, self.vocab)
             out = self.model(inputs_embeds=emb, use_cache=False,
-                             output_hidden_states=True)
+                             output_hidden_states=True, **self.keep)
             hs = out.hidden_states[-1][0, -1].float()
             ctrl = int(self.ctrl_out(self.ctrl_norm(hs)).argmax(-1))
             act = int(self.act_head(self.act_norm(hs)).argmax(-1))
             return CTRL_TOKENS[ctrl], act
 
-    def turn(self, sess, emit, cancelled):
-        """Decode from a snapshot; release the GPU lock between decode steps."""
+    def turn(self, sess, emit, cancelled, pause=None):
+        """Decode from a snapshot; release the GPU lock between decode steps.
+
+        `pause()` returning True means the reply text is already well ahead of speech
+        while TTS is synthesising; decoding then waits so the two processes do not
+        time-slice the GPU (text runs ~10x faster than speech, so this costs nothing
+        audible and gives TTS the GPU to itself).
+        """
         if cancelled.is_set():
             return ''
         with self.lock, torch.no_grad():
@@ -184,7 +282,7 @@ class Brain:
                      'ctrl_pos': None, 'ctrl_lab': None}
             emb = embed(self.model, self.proj, self.bias, self.ctrl_emb, batch, self.vocab)
             out = self.model(inputs_embeds=emb, use_cache=True,
-                             output_hidden_states=True)
+                             output_hidden_states=True, **self.keep)
             prefill_ms = (time.time() - t0) * 1000
             hs = out.hidden_states[-1][0, -1].float()
             ctrl = int(self.ctrl_out(self.ctrl_norm(hs)).argmax(-1))
@@ -198,11 +296,17 @@ class Brain:
                            past_key_values=past, use_cache=True)
             ttft_ms = (time.time() - t1) * 1000
             past, logits = o.past_key_values, o.logits[:, -1]
-        tokens, lat, speech = [], [], PublicSpeech()
+        tokens, lat, speech = [], [], PublicSpeech(lead_words=LEAD_WORDS)
         raw = ''
+        paused = 0.0
         for i in range(320):
             if cancelled.is_set() or (i >= MAX_NEW and not speech.in_tool(raw)):
                 break
+            if pause is not None and paused < 20:
+                t3 = time.time()
+                while pause() and not cancelled.is_set() and paused + time.time() - t3 < 20:
+                    time.sleep(0.015)
+                paused += time.time() - t3
             with self.lock, torch.no_grad():
                 if cancelled.is_set():
                     break
@@ -222,7 +326,11 @@ class Brain:
                 emit('sentence', text=clause)
             emit('latency', ttft_ms=round(ttft_ms, 1),
                  decode_p50=round(float(np.median(lat)), 1) if lat else None,
-                 tokens=len(tokens), prompt_tokens=len(ids))
+                 tokens=len(tokens), prompt_tokens=len(ids),
+                 prefill_ms=round(prefill_ms, 1), paused_ms=round(paused * 1000))
+            print(f'[thinker] prefill={prefill_ms:.0f}ms ttft={ttft_ms:.0f}ms '
+                  f'decode_p50={np.median(lat) if lat else 0:.1f}ms/tok tokens={len(tokens)} '
+                  f'ctx={len(ids)} paused={paused * 1000:.0f}ms', flush=True)
         return raw.strip()
 
 
@@ -237,6 +345,10 @@ class Voice:
         self.next_id = 1
         self.lock = asyncio.Lock()
         self.ready = asyncio.Event()
+        # Only the TTS worker aborts in-flight work; a stale clause used to keep the
+        # GPU busy for seconds after a barge-in and delay the next reply's audio.
+        self.cancellable = lane == 'tts'
+        self.busy = False
 
     async def start(self):
         # audio comes back base64-in-one-line (~200 KB per sentence), far above
@@ -297,13 +409,22 @@ class Voice:
             self.pending[rid] = fut
             assert self.proc and self.proc.stdin
             self.proc.stdin.write((json.dumps(payload) + '\n').encode())
+            self.busy = True
             try:
                 await self.proc.stdin.drain()
                 result = await asyncio.wait_for(fut, timeout)
                 if result.get('error'):
                     raise RuntimeError(result['error'])
                 return result
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                # wait_for cancels `fut` itself, so "no result yet" is done-and-cancelled too.
+                answered = fut.done() and not fut.cancelled()
+                if self.cancellable and not answered and self.proc.returncode is None:
+                    # The caller gave up (barge-in, Stop, timeout): free the worker now.
+                    self.proc.stdin.write((json.dumps({'op': 'cancel', 'id': rid}) + '\n').encode())
+                raise
             finally:
+                self.busy = False
                 self.pending.pop(rid, None)
 
 
@@ -349,7 +470,12 @@ def main():
             if app_state.web_search:
                 tools = [*tools, WEB_SEARCH]
             app_state.brain = await asyncio.to_thread(Brain, args.ckpt, system, tools)
-            print('BRAIN_READY', {'warm_ms': app_state.brain.warm_ms}, flush=True)
+            print('BRAIN_READY', {'warm_ms': app_state.brain.warm_ms, **app_state.brain.info},
+                  flush=True)
+            if not app_state.brain.info['fla']:
+                print('NOTE: flash-linear-attention is not installed; Qwen3.5 linear-attention '
+                      'layers use the slow reference PyTorch path (see scripts/install_env.sh).',
+                      flush=True)
             await app_state.input.start()
             await app_state.tts.start()
             if app_state.avatar:

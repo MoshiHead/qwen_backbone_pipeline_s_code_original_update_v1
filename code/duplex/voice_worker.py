@@ -20,7 +20,9 @@ import os
 import base64
 import io
 import json
+import queue
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -53,13 +55,56 @@ def wav_bytes(w, sr):
     return buf.getvalue()
 
 
+class Requests:
+    """stdin on a thread, so a 'cancel' line is seen while a synthesis is running.
+
+    {"op":"cancel","id":N} aborts request N: immediately if it is the one being
+    generated (checked once per 80 ms codec frame), or before it starts if it is queued.
+    """
+
+    def __init__(self):
+        self.q = queue.Queue()
+        self.cancelled = set()
+        self.current = None
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(req, dict) and req.get('op') == 'cancel':
+                if req.get('id') is not None:
+                    self.cancelled.add(req['id'])
+                continue
+            self.q.put(req)
+        self.q.put(None)
+
+    def is_cancelled(self):
+        return self.current is not None and self.current in self.cancelled
+
+    def __iter__(self):
+        while (req := self.q.get()) is not None:
+            if isinstance(req, dict):
+                yield req
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('lane', choices=('tts', 'input'))
     args = parser.parse_args()
     t0 = time.time()
+    requests = Requests()
+    fast_report = None
+    Cancelled = type('NeverRaised', (Exception,), {})  # replaced in the TTS lane
     if args.lane == 'tts':
         from qwen_tts import Qwen3TTSModel
+        import tts_fast
+        Cancelled = tts_fast.Cancelled
         tts = Qwen3TTSModel.from_pretrained(TTS_MODEL, device_map='cuda:0',
                                             dtype=torch.bfloat16,
                                             attn_implementation='sdpa', local_files_only=True)
@@ -112,27 +157,31 @@ def main():
         return lat[:, :keep].numpy()
 
     if args.lane == 'tts':
-        synthesize('Hello.')
+        # Installs the fast code-predictor path (see tts_fast.py) and warms the model;
+        # AIDEN_TTS_FAST=off keeps the original Hugging Face generate path.
+        fast_report = tts_fast.install(tts, lambda: synthesize('Hello.'),
+                                       os.environ.get('AIDEN_TTS_FAST', 'graph'),
+                                       requests.is_cancelled)
     else:
         silence = np.zeros(8000, dtype=np.float32)
         list(asr.transcribe(silence, beam_size=1, language='en', word_timestamps=True)[0])
         prosody(silence)
-    print(json.dumps({'ready': True, 'lane': args.lane,
-                      'warm_s': round(time.time() - t0, 2)}), flush=True)
+    ready = {'ready': True, 'lane': args.lane, 'warm_s': round(time.time() - t0, 2)}
+    if fast_report is not None:
+        ready['tts_fast'] = fast_report.get('mode')
+    print(json.dumps(ready), flush=True)
 
     def vector(lat):
         return base64.b64encode(lat.mean(axis=1).astype(np.float16).tobytes()).decode()
 
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except ValueError:
-            continue
+    for req in requests:
         op, rid = req.get('op'), req.get('id')
         t0 = time.time()
+        if rid is not None and rid in requests.cancelled:
+            requests.cancelled.discard(rid)
+            print(json.dumps({'id': rid, 'error': 'cancelled'}), flush=True)
+            continue
+        requests.current = rid
         try:
             if args.lane == 'tts' and op == 'tts':
                 texts = req.get('texts')
@@ -142,14 +191,14 @@ def main():
                 if not texts:
                     print(json.dumps({'id': rid, 'error': 'empty'}), flush=True)
                     continue
-                # One batched call: the model is slow per sentence (~1x real time),
-                # so batching is what lets audio arrive ahead of playback.
                 try:
                     if len(texts) == 1:
                         # single-clause path is ~2x faster than the list API
                         wavs, sr = synthesize(texts[0])
                     else:
                         wavs, sr = synth_batch(texts)
+                except Cancelled:
+                    raise
                 except Exception:
                     wavs, sr = [synthesize(t)[0][0] for t in texts], SR
                 audios = []
@@ -161,8 +210,10 @@ def main():
                             torch.from_numpy(w), sr, SR).numpy()
                     audios.append({'dur': round(len(w) / SR, 3),
                                    'audio_b64': base64.b64encode(wav_bytes(w, SR)).decode()})
-                out = {'id': rid, 'sr': SR, 'audios': audios,
-                       'ms': round((time.time() - t0) * 1000, 1)}
+                ms = round((time.time() - t0) * 1000, 1)
+                dur = sum(a['dur'] for a in audios)
+                out = {'id': rid, 'sr': SR, 'audios': audios, 'ms': ms,
+                       'rtf': round(ms / 1000 / dur, 3) if dur else None}
                 if len(audios) == 1:
                     out.update(audio_b64=audios[0]['audio_b64'], dur=audios[0]['dur'])
                 print(json.dumps(out), flush=True)
@@ -212,7 +263,12 @@ def main():
             else:
                 print(json.dumps({'id': rid, 'error': f'unknown op {op}'}), flush=True)
         except Exception as exc:
-            print(json.dumps({'id': rid, 'error': repr(exc)[:400]}), flush=True)
+            print(json.dumps({'id': rid, 'error': 'cancelled' if isinstance(exc, Cancelled)
+                              else repr(exc)[:400]}),
+                  flush=True)
+        finally:
+            requests.cancelled.discard(rid)
+            requests.current = None
 
 
 if __name__ == '__main__':

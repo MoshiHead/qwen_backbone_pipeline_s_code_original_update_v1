@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import operator
+import os
 import re
 import struct
 import threading
@@ -36,9 +37,28 @@ content="width=device-width,initial-scale=1"><title>Aiden · private demo</title
 <label>Access code <input type="password" name="code" required autofocus></label>
 <button>Open demo</button></form></body></html>'''
 PLAYBACK_TAIL = .45
+# First audio: the first spoken chunk is cut after about this many words (or at an
+# earlier comma), in browser and avatar mode alike. TTS time scales with audio length,
+# so a ~1.5 s lead-in plays while the rest of the sentence is synthesised. 0 = off.
+LEAD_WORDS = int(os.environ.get('AIDEN_LEAD_WORDS', '6'))
+# Browser mode: synthesised-but-unplayed clauses allowed before TTS waits for playback.
+AHEAD_CLAUSES = int(os.environ.get('AIDEN_TTS_AHEAD', '3'))
+# Thinker waits while TTS is busy and this many clauses are already queued for speech.
+THINKER_YIELD = int(os.environ.get('AIDEN_THINKER_YIELD', '2'))
+# Barge-in: overlap checks every FLOOR_STEP voiced samples (0.2 s), up to FLOOR_CHECKS;
+# a transcript is read from TRANSCRIPT_FROM voiced samples (0.4 s) on.
+FLOOR_STEP, FLOOR_CHECKS, TRANSCRIPT_FROM = 3200, 8, 6400
 ACK_WORD = r'(?:ok(?:ay)?|(?:m+\s*h+m+|m{2,})|uh\s*huh|yeah|yep|yup|right|sure|thanks|thank you|got it|I see)'
 BACKCHANNEL = re.compile(rf'{ACK_WORD}(?:\s+{ACK_WORD})*', re.I)
 STOP_REQUEST = re.compile(r'(?:stop|wait|hold on|one second|just a second)', re.I)
+# Words that open a floor grab: "wait, ...", "no, Paris", "actually, ...", "sorry, ...".
+INTERRUPT_LEAD = re.compile(r'^(?:wait|stop|hold on|hang on|sorry|excuse me|no|nope|actually|'
+                            r'but|instead|let me|can you|could you|what about|how about)\b', re.I)
+FUNCTION_WORDS = frozenset(
+    'a an the of to in on at by for from with and or but so as than that which who whose '
+    'is are was were be been being am it its this these those there their his her my your '
+    'our not no into onto about over under after before during if when while because '
+    'very more most much quite really just also too such'.split())
 BLOCK = re.compile(r'<tool_call>\s*<function=(\w+)>\s*(.*?)\s*</function>\s*</tool_call>', re.S)
 PARAM = re.compile(r'<parameter=(\w+)>\s*(.*?)\s*</parameter>', re.S)
 WEATHER = re.compile(r'\b(?:weather|forecast|temperature\s+(?:in|for)|chance of rain|will it rain)\b', re.I)
@@ -100,6 +120,49 @@ def confirms_interruption(text):
         return False
     content = re.sub(rf'^(?:{ACK_WORD}\s+)+', '', normalized, flags=re.I)
     return len(content.split()) >= 2 and content.split()[-1] not in ('but', 'and', 'so')
+
+
+def should_interrupt(text, control=None):
+    """Decide a barge-in from a partial transcript (plus prosody when available).
+
+    The prosody head alone proved unreliable at onset, so a clear transcript may stop
+    Aiden without a YIELD, but the bar rises when prosody says CONTINUE. Backchannels
+    and incomplete fragments ("okay but") never stop him; echo is checked by the caller.
+    """
+    normalized = utterance_text(text)
+    if not normalized or BACKCHANNEL.fullmatch(normalized):
+        return False
+    if STOP_REQUEST.fullmatch(normalized):
+        return True
+    if not confirms_interruption(text):
+        return False
+    content = re.sub(rf'^(?:{ACK_WORD}\s+)+', '', normalized, flags=re.I)
+    words = len(content.split())
+    if control == '<|yield|>' or INTERRUPT_LEAD.match(content):
+        return True
+    if control == '<|continue|>':
+        return words >= 6
+    return words >= 3
+
+
+def lead_cut(text, max_words):
+    """End of a short first chunk in a growing text, or 0 to wait for more.
+
+    Prefers an early clause mark; otherwise cuts after `max_words` complete words,
+    extended by up to three words so the chunk does not end on "the"/"for"/"was",
+    which TTS would read with a falling, sentence-final pitch.
+    """
+    words = list(re.finditer(r'\S+(?=\s)', text))   # only words already followed by a space
+    for m in words[:max_words]:
+        if re.search(r'[A-Za-z][,;:.!?]["”’)]*$', m.group()):
+            return m.end()
+    if len(words) < max_words:
+        return 0
+    for j in range(max_words - 1, min(max_words + 3, len(words))):
+        word = words[j].group().lower().strip('"“”‘’()')
+        if word not in FUNCTION_WORDS and not word.endswith('ly'):   # "partly | cloudy"
+            return words[j].end()
+    return words[max_words - 1].end() if len(words) >= max_words + 3 else 0
 
 
 def split_lead(text, max_words=8):
@@ -191,8 +254,9 @@ def tools_for_turn(tools, text, history=()):
 class PublicSpeech:
     """Never send markup or reasoning to TTS, even across token boundaries."""
 
-    def __init__(self):
+    def __init__(self, lead_words=0):
         self.offset = 0
+        self.lead_words = lead_words
 
     @staticmethod
     def public(raw):
@@ -215,6 +279,11 @@ class PublicSpeech:
                 end = 18 + phrase.end() if phrase else 0
             if not end and len(rest) > 75:
                 end = rest.rfind(' ', 24, 76)
+            if self.offset == 0 and self.lead_words and not final:
+                # First chunk only: start speaking on a short lead-in, not a full clause.
+                lead = lead_cut(rest, self.lead_words)
+                if lead and (end <= 0 or lead < end):
+                    end = lead
             if end <= 0 and (final or text != raw and '<tool_call>' in raw):
                 end = len(rest)
             if end <= 0:
@@ -443,12 +512,19 @@ class Connection:
                     r.speech.put_nowait(notice)
                     await self.complete(r, audio, public)
                     return
+            tts = getattr(self.demo, 'tts', None)
+
+            def pause():
+                # Read from the thinker thread: two plain attribute/len reads, no await.
+                return bool(getattr(tts, 'busy', False)) and r.speech.qsize() >= THINKER_YIELD
+
             for attempt in range(3):
                 prompt = Prompt(events, history, tools_ctx=list(r.messages), available_tools=available)
 
                 async def inference():
                     try:
-                        return await asyncio.to_thread(self.demo.brain.turn, prompt, emit, r.cancelled)
+                        return await asyncio.to_thread(self.demo.brain.turn, prompt, emit, r.cancelled,
+                                                       pause if THINKER_YIELD > 0 else None)
                     finally:
                         queue.put_nowait((None, {}))
 
@@ -460,8 +536,12 @@ class Connection:
                             break
                         if kind == 'sentence':
                             text = payload['text']
-                            if not public and self.demo.avatar:
-                                head, tail = split_lead(text)
+                            # The thinker already cuts a LEAD_WORDS lead-in; this catches a
+                            # long first clause (lead disabled, or avatar's historic 8-word cut).
+                            # It used to run only with an avatar, so browser mode synthesised
+                            # a whole first clause before any audio could play.
+                            if not public and (LEAD_WORDS or self.demo.avatar):
+                                head, tail = split_lead(text, LEAD_WORDS + 3 if LEAD_WORDS else 8)
                                 if tail:
                                     r.speech.put_nowait(head)
                                     r.speech.put_nowait(tail)
@@ -547,7 +627,7 @@ class Connection:
     async def speak(self, r):
         done = False
         while not done:
-            while not self.demo.avatar and len(r.chunks) - len(r.heard) >= 2:
+            while not self.demo.avatar and len(r.chunks) - len(r.heard) >= max(2, AHEAD_CLAUSES):
                 # The avatar's own PCM return stream is the pacing clock in avatar
                 # mode; only the browser-audio path needs this client-ack gate.
                 r.playback.clear()
@@ -587,7 +667,8 @@ class Connection:
                     await self.send('audio', epoch=r.epoch, seq=seq, text=text,
                                     b64=audio['audio_b64'], ms=result.get('ms'),
                                     dur=audio.get('dur'))
-            print(f'[speak {r.epoch}] batch={len(batch)} tts={result.get("ms")}ms', flush=True)
+            print(f'[speak {r.epoch}] batch={len(batch)} tts={result.get("ms")}ms '
+                  f'rtf={result.get("rtf")} words={sum(len(t.split()) for t in batch)}', flush=True)
         if self.demo.avatar:
             await self.demo.avatar.end_reply()
             print(f'[speak {r.epoch}] end_reply done', flush=True)
@@ -638,34 +719,59 @@ class Connection:
         self.pcm.extend(pcm)
         self.voiced += len(x) if voiced else 0
         self.quiet = 0 if voiced else self.quiet + len(x)
-        if (voiced and mic.overlap and self.reply is mic.overlap and mic.checks < 2
-                and self.voiced >= (3200, 9600)[mic.checks]
+        # Overlap checks every 0.2 s of voiced speech (previously only two, at 0.2 s and
+        # 0.6 s, and the second could stop Aiden only if prosody said YIELD at that
+        # instant; otherwise the stop waited for the 560 ms endpoint plus full ASR).
+        if (voiced and mic.overlap and self.reply is mic.overlap and mic.checks < FLOOR_CHECKS
+                and self.voiced >= FLOOR_STEP * (mic.checks + 1)
                 and (not mic.floor_job or mic.floor_job.done())):
             mic.checks += 1
-            mic.floor_job = self.spawn(self.floor(mic, bytes(self.pcm)[-25600:], mic.checks == 2))
+            pcm = bytes(self.pcm)
+            read = self.voiced >= TRANSCRIPT_FROM
+            # Prosody keeps the trained 0.8 s onset window; the transcript gets up to 3 s.
+            mic.floor_job = self.spawn(self.floor(mic, pcm[-25600:], read,
+                                                  pcm[-96000:] if read else None))
         if self.quiet >= int(.56 * RATE) or len(self.pcm) >= 28 * RATE:
             self.endpoint()
 
-    async def floor(self, mic, pcm, confirmed):
+    async def floor(self, mic, pcm, confirmed, text_pcm=None):
+        """Overlap check: prosody decision and (if `confirmed`) a partial transcript.
+
+        The two run concurrently: the thinker evaluates prosody while Whisper reads the
+        words. A transcript that clearly takes the floor stops Aiden without waiting for
+        the speaker to finish (see should_interrupt); echo of his own words never does.
+        """
         r = mic.overlap
         if not r or self.mic is not mic or self.reply is not r:
             return
-        v = (await self.demo.input.call(audio_payload(pcm, 'onset')))['vec']
-        if not v or self.mic is not mic or self.reply is not r:
-            return
-        ctrl, _ = await asyncio.to_thread(self.demo.brain.decide,
-                                          Prompt([{'vec': v}], played=r.played))
+
+        async def prosody():
+            v = (await self.demo.input.call(audio_payload(pcm, 'onset')))['vec']
+            if not v or self.mic is not mic or self.reply is not r:
+                return None
+            ctrl, _ = await asyncio.to_thread(self.demo.brain.decide,
+                                              Prompt([{'vec': v}], played=r.played))
+            return ctrl
+
+        async def transcript():
+            if not confirmed:
+                return None
+            res = await self.demo.input.call(audio_payload(text_pcm or pcm, 'partial'))
+            return res.get('text', '')
+
+        ctrl, text = await asyncio.gather(prosody(), transcript())
         if self.mic is not mic or self.reply is not r:
             return
-        mic.prosody_control = ctrl
-        await self.send('floor', control=ctrl, source='prosody', provisional=True,
-                        epoch=r.epoch, ms=round((time.monotonic()-mic.onset_at)*1000))
-        if ctrl == '<|yield|>' and confirmed and self.mic is mic and self.reply is r:
-            partial = await self.demo.input.call(audio_payload(pcm, 'partial'))
-            if self.mic is mic and self.reply is r and confirms_interruption(partial.get('text', '')):
-                await self.send('floor', control='<|yield|>', source='confirmed interruption',
-                                epoch=r.epoch, ms=round((time.monotonic()-mic.onset_at)*1000))
-                await self.cancel('voice interruption')
+        if ctrl and ctrl != mic.prosody_control:
+            mic.prosody_control = ctrl
+            await self.send('floor', control=ctrl, source='prosody', provisional=True,
+                            epoch=r.epoch, ms=round((time.monotonic()-mic.onset_at)*1000))
+        if (text and should_interrupt(text, ctrl or mic.prosody_control)
+                and not self._looks_like_echo(text, r)):
+            await self.send('floor', control='<|yield|>', source='confirmed interruption',
+                            text=text, prosody_control=ctrl or mic.prosody_control,
+                            epoch=r.epoch, ms=round((time.monotonic()-mic.onset_at)*1000))
+            await self.cancel('voice interruption')
 
     def endpoint(self):
         pcm, mic, voice = bytes(self.pcm), self.mic, self.voiced

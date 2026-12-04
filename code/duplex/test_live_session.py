@@ -5,8 +5,9 @@ import unittest
 from types import SimpleNamespace
 
 from live_session import (Connection, MicTurn, PLAYBACK_TAIL, PublicSpeech, Reply,
-                          confirms_interruption, demo_tool, is_backchannel, requested_search,
-                          tool_calls, tools_for_turn)
+                          confirms_interruption, demo_tool, is_backchannel, lead_cut,
+                          requested_search, should_interrupt, split_lead, tool_calls,
+                          tools_for_turn)
 from tavily_search import WEB_SEARCH, plain
 
 
@@ -109,6 +110,66 @@ class ToolTests(unittest.TestCase):
             with self.subTest(phrase=phrase):
                 self.assertFalse(is_backchannel(phrase))
                 self.assertTrue(confirms_interruption(phrase))
+
+
+def stream(text, speech):
+    """Feed text token-by-token (here: char-by-char) as the thinker does, then finish."""
+    parts = [p for i in range(len(text) + 1) for p in speech.feed(text[:i])]
+    return parts + speech.feed(text, final=True)
+
+
+class LeadChunkTests(unittest.TestCase):
+    def test_first_chunk_is_short_and_text_is_preserved(self):
+        for text in ('The Eiffel Tower was built for the 1889 World’s Fair in Paris. '
+                     'It was meant to be temporary.',
+                     'Sure, the Eiffel Tower was finished in 1889 for the World’s Fair.',
+                     'Rome was founded, according to legend, in 753 BC by Romulus and Remus.'):
+            with self.subTest(text=text):
+                parts = stream(text, PublicSpeech(lead_words=6))
+                self.assertLessEqual(len(parts[0].split()), 9)
+                self.assertEqual(' '.join(parts).split(), text.split())
+                # later chunks follow the normal clause rules
+                self.assertEqual(parts[1:], stream(text[len(parts[0]):].lstrip(), PublicSpeech()))
+
+    def test_lead_prefers_clause_mark_and_avoids_function_word_endings(self):
+        self.assertEqual(stream('Sure, here it is in detail now.', PublicSpeech(lead_words=6))[0],
+                         'Sure,')
+        first = stream('The Eiffel Tower was built for the 1889 World’s Fair.',
+                       PublicSpeech(lead_words=6))[0]
+        self.assertEqual(first, 'The Eiffel Tower was built for the 1889')
+        self.assertEqual(lead_cut('one two three', 6), 0)   # wait for more words
+
+    def test_lead_never_speaks_tool_markup(self):
+        text = 'Let me look that up for you right now.\n' + CALL
+        parts = stream(text, PublicSpeech(lead_words=6))
+        self.assertTrue(all('<' not in p for p in parts))
+        self.assertEqual(' '.join(parts), 'Let me look that up for you right now.')
+
+    def test_short_reply_is_one_chunk_and_lead_is_not_split_again(self):
+        self.assertEqual(stream('Sure thing!', PublicSpeech(lead_words=6)), ['Sure thing!'])
+        lead = 'The Eiffel Tower was built for the 1889'
+        self.assertEqual(split_lead(lead, 6 + 3), (lead, ''))
+
+
+class InterruptRuleTests(unittest.TestCase):
+    def test_floor_grabs_stop_without_prosody(self):
+        for text in ('Wait.', 'Wait, actually', 'No, Paris.', 'Sorry, tell me about Rome',
+                     'Okay wait tell me about Rome', 'Can you tell me about Rome instead'):
+            with self.subTest(text=text):
+                self.assertTrue(should_interrupt(text, '<|continue|>'))
+                self.assertTrue(should_interrupt(text, None))
+
+    def test_backchannels_and_fragments_never_stop(self):
+        for ctrl in ('<|yield|>', '<|continue|>', None):
+            for text in ('Okay, okay.', 'Mm-hm.', 'Yeah, right.', 'Okay but', 'Thank you.', ''):
+                with self.subTest(text=text, ctrl=ctrl):
+                    self.assertFalse(should_interrupt(text, ctrl))
+
+    def test_continue_prosody_raises_the_bar(self):
+        self.assertFalse(should_interrupt('That is interesting', '<|continue|>'))
+        self.assertTrue(should_interrupt('That is interesting', '<|respond|>'))
+        self.assertTrue(should_interrupt('That is interesting', '<|yield|>'))
+        self.assertTrue(should_interrupt('tell me about the history of Rome instead', '<|continue|>'))
 
 
 class EchoGuardTests(unittest.TestCase):
@@ -244,6 +305,70 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         await c.floor(mic, b'\x00\x00', confirmed=True)
         self.assertIsNone(c.reply)
         self.assertTrue(any(event['type'] == 'cancel' for event in out))
+
+    def overlap(self, prosody, transcripts, chunks=('The tower is three hundred metres tall.',)):
+        out = []
+
+        async def send(data):
+            out.append(data)
+
+        texts = iter(transcripts)
+
+        async def worker(payload):
+            return {'vec': 'fixture'} if payload['op'] == 'onset' else {'text': next(texts)}
+
+        brain = SimpleNamespace(decide=lambda _: (prosody, 0))
+        c = Connection(SimpleNamespace(input=SimpleNamespace(call=worker), brain=brain),
+                       SimpleNamespace(closed=False, send_json=send))
+        r = c.reply = Reply(1, 'old request')
+        r.chunks = dict(enumerate(chunks, 1))
+        r.playing.add(1)
+        mic = c.mic = MicTurn(time.monotonic(), r)
+        return c, r, mic, out
+
+    async def test_clear_transcript_stops_without_yield_prosody(self):
+        c, r, mic, out = self.overlap('<|respond|>', ['Wait, actually, tell me about Rome'])
+        await c.floor(mic, b'\x00\x00', confirmed=True)
+        self.assertIsNone(c.reply)
+        self.assertTrue(r.cancelled.is_set())
+        self.assertEqual([e['source'] for e in out if e['type'] == 'floor'],
+                         ['prosody', 'confirmed interruption'])
+
+    async def test_continue_prosody_and_comment_keeps_talking(self):
+        c, r, mic, out = self.overlap('<|continue|>', ['That is interesting'])
+        await c.floor(mic, b'\x00\x00', confirmed=True)
+        self.assertIs(c.reply, r)
+        self.assertFalse(any(e['type'] == 'cancel' for e in out))
+
+    async def test_echo_of_own_words_never_stops_fast_path(self):
+        c, r, mic, out = self.overlap('<|yield|>', ['three hundred metres tall'])
+        await c.floor(mic, b'\x00\x00', confirmed=True)
+        self.assertIs(c.reply, r)
+
+    async def test_prosody_only_check_reads_no_transcript(self):
+        c, r, mic, out = self.overlap('<|yield|>', [])   # next(texts) would raise
+        await c.floor(mic, b'\x00\x00', confirmed=False)
+        self.assertIs(c.reply, r)
+        self.assertEqual(mic.prosody_control, '<|yield|>')
+
+    def test_overlap_checks_are_scheduled_every_200ms_of_voice(self):
+        jobs = []
+        finished = SimpleNamespace(done=lambda: True)
+
+        def spawn(coro):
+            jobs.append(coro.cr_frame.f_locals.get('confirmed'))
+            coro.close()
+            return finished
+
+        c = Connection(SimpleNamespace(), SimpleNamespace(closed=False))
+        c.spawn = spawn
+        r = c.reply = Reply(1, 'old')
+        r.chunks = {1: 'x'}
+        loud = b'\x00\x40' * 512
+        for _ in range(40):   # 40 x 32 ms = 1.28 s of voiced audio
+            c.pcm_frame(loud)
+        # checks at 0.2 ... 1.2 s; the transcript is read from 0.4 s on
+        self.assertEqual(jobs, [False, True, True, True, True, True])
 
 
 if __name__ == '__main__':
