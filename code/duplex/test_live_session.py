@@ -351,6 +351,54 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(c.reply, r)
         self.assertEqual(mic.prosody_control, '<|yield|>')
 
+    def fragment_conn(self, transcripts):
+        out, begun = [], []
+
+        async def send(data):
+            out.append(data)
+
+        texts = iter(transcripts)
+
+        async def asr(_):
+            t = next(texts)
+            return {'text': t, 'words': [{'w': w} for w in t.split()]}
+
+        c = Connection(SimpleNamespace(input=SimpleNamespace(call=asr)),
+                       SimpleNamespace(closed=False, send_json=send))
+
+        async def begin(text, words=(), *, reason='new request'):
+            await c.cancel(reason)
+            begun.append((text, len(words)))
+        c.begin = begin
+        return c, out, begun
+
+    async def test_pause_inside_interruption_is_joined_not_answered(self):
+        """Notebook run: 'Wait, actually, ‖ tell me about Rome instead.' was split at the
+        comma pause and Aiden answered the fragment ("I'm ready when you are.")."""
+        c, out, begun = self.fragment_conn(['Wait, actually,', 'tell me about Rome instead.'])
+        old = c.reply = Reply(1, 'Eiffel Tower')
+        old.chunks = {1: 'The Eiffel Tower was built for the 1889'}
+        old.playing.add(1)
+        await c.transcribe(b'\x00\x00', MicTurn(time.monotonic(), old), 0)
+        self.assertTrue(old.cancelled.is_set())        # still stops him immediately
+        self.assertEqual(begun, [])                    # but does not answer "Wait, actually"
+        await c.transcribe(b'\x00\x00', MicTurn(time.monotonic(), None), 0)
+        self.assertEqual(begun, [('Wait, actually, tell me about Rome instead.', 7)])
+
+    async def test_lone_fragments_after_the_hold(self):
+        import live_session
+        hold, live_session.FRAGMENT_HOLD = live_session.FRAGMENT_HOLD, 0.01
+        try:
+            for text, answered in (('Um, so', False), ('Wait.', False), ('No.', True)):
+                with self.subTest(text=text):
+                    c, out, begun = self.fragment_conn([text])
+                    await c.transcribe(b'\x00\x00', MicTurn(time.monotonic(), None), 0)
+                    await asyncio.sleep(0.05)
+                    self.assertEqual(bool(begun), answered)
+                    self.assertIsNone(c.fragment)
+        finally:
+            live_session.FRAGMENT_HOLD = hold
+
     def test_overlap_checks_are_scheduled_every_200ms_of_voice(self):
         jobs = []
         finished = SimpleNamespace(done=lambda: True)

@@ -54,6 +54,13 @@ STOP_REQUEST = re.compile(r'(?:stop|wait|hold on|one second|just a second)', re.
 # Words that open a floor grab: "wait, ...", "no, Paris", "actually, ...", "sorry, ...".
 INTERRUPT_LEAD = re.compile(r'^(?:wait|stop|hold on|hang on|sorry|excuse me|no|nope|actually|'
                             r'but|instead|let me|can you|could you|what about|how about)\b', re.I)
+# A pause inside "Wait, actually, ‖ tell me about Rome" ends the turn at the 560 ms
+# endpoint. A transcript made only of these words is held, not answered, and joined
+# with the continuation; alone, it is dropped unless it is an answer ("no", "okay").
+FILLER = frozenset('wait actually hold on hang sorry um umm uh uhh so well ok okay no nope hmm '
+                   'hey excuse me just a second one oh and but stop like i mean'.split())
+ANSWER_WORDS = frozenset('no nope ok okay yes'.split())
+FRAGMENT_HOLD, FRAGMENT_MAX = 1.2, 4.0
 FUNCTION_WORDS = frozenset(
     'a an the of to in on at by for from with and or but so as than that which who whose '
     'is are was were be been being am it its this these those there their his her my your '
@@ -120,6 +127,12 @@ def confirms_interruption(text):
         return False
     content = re.sub(rf'^(?:{ACK_WORD}\s+)+', '', normalized, flags=re.I)
     return len(content.split()) >= 2 and content.split()[-1] not in ('but', 'and', 'so')
+
+
+def is_fragment(text):
+    """Only floor-taking filler, no request yet: "Wait, actually," / "Um, so" / "Sorry,"."""
+    words = utterance_text(text).split()
+    return 0 < len(words) <= 5 and all(w in FILLER for w in words)
 
 
 def should_interrupt(text, control=None):
@@ -431,6 +444,7 @@ class Connection:
         self.send_lock = asyncio.Lock()
         self.asr_revision = 0
         self.finishing = set()
+        self.fragment = None   # held "Wait, actually," awaiting the rest of the sentence
 
     async def send(self, kind, **payload):
         if not self.ws.closed:
@@ -827,6 +841,17 @@ class Connection:
                                 epoch=overlap.epoch, prosody_control=mic.prosody_control,
                                 ms=round((time.monotonic()-mic.onset_at)*1000), asr_ms=res.get('ms'))
                 return
+            words = res.get('words') or []
+            held, self.fragment = self.fragment, None
+            if held and time.monotonic() - held['t'] <= FRAGMENT_MAX:
+                text, words = f"{held['text']} {text}", held['words'] + words
+            if is_fragment(text):
+                if overlap and self.reply is overlap:
+                    await self.cancel('voice interruption')   # "wait," still stops him at once
+                frag = self.fragment = {'text': text, 'words': words, 't': time.monotonic()}
+                await self.send('floor', control='<|wait|>', source='holding for the rest', text=text)
+                self.spawn(self.flush_fragment(frag))
+                return
             if overlap and STOP_REQUEST.fullmatch(utterance_text(text)):
                 if self.reply is overlap:
                     await self.cancel('voice stop request')
@@ -836,13 +861,24 @@ class Connection:
                                 epoch=overlap.epoch, prosody_control=mic.prosody_control,
                                 ms=round((time.monotonic()-mic.onset_at)*1000))
             await self.send('user', text=text, asr_ms=res.get('ms'))
-            await self.begin(text, res.get('words') or [],
+            await self.begin(text, words,
                              reason='voice interruption' if overlap else 'new request')
+
+    async def flush_fragment(self, frag):
+        """No continuation followed a held fragment: drop "wait", answer "no"/"okay"."""
+        await asyncio.sleep(FRAGMENT_HOLD)
+        if self.fragment is not frag or self.mic is not None or self.input_jobs:
+            return   # consumed, or the user is still talking (that transcript will join it)
+        self.fragment = None
+        if ANSWER_WORDS.intersection(utterance_text(frag['text']).split()):
+            await self.send('user', text=frag['text'])
+            await self.begin(frag['text'], frag['words'])
 
     async def message(self, data):
         kind = data.get('type')
         r = self.reply
         if kind in ('stop', 'text'):
+            self.fragment = None
             self.asr_revision += 1
             self.pcm.clear()
             self.mic = None

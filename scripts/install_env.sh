@@ -18,7 +18,7 @@ python3.12 -m venv "$ROOT/.venv-thinker"
 # at run time disables it without uninstalling.
 if [ "${AIDEN_FAST_KERNELS:-1}" = 1 ]; then
   echo "torch==2.8.0" > "$ROOT/.venv-thinker/torch-pin.txt"
-  "$ROOT/.venv-thinker/bin/pip" install -q -c "$ROOT/.venv-thinker/torch-pin.txt" flash-linear-attention \
+  "$ROOT/.venv-thinker/bin/pip" install -q -c "$ROOT/.venv-thinker/torch-pin.txt" flash-linear-attention==0.6.1 \
     && "$ROOT/.venv-thinker/bin/python" -c "import fla.ops.gated_delta_rule; print('fla ok')" \
     || echo "WARNING: flash-linear-attention unavailable; the thinker uses the slower PyTorch path"
   # causal-conv1d compiles CUDA code when no prebuilt wheel matches (can take 20+ min).
