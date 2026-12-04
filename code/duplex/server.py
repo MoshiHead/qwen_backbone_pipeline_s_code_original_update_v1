@@ -94,6 +94,24 @@ class Brain:
                      'logits_to_keep': bool(self.keep)}
         self.info['lora'] = self._merge_lora()
         self.warm()
+        self.info['decide_warm_ms'] = self._warm_decide()
+
+    def _warm_decide(self):
+        """Run the floor-decision path once per prompt-size class before serving.
+
+        decide() prefills with use_cache=False, which sends Qwen3.5's linear-attention
+        layers down a different kernel specialisation (no final state) than turn().
+        With flash-linear-attention those Triton kernels compile on first use, which
+        stalled the first barge-in checks for seconds (v2 run: prosody never arrived,
+        barge-in fell back to the 560 ms endpoint path and took 3.0 s).
+        """
+        t0 = time.time()
+        vec = base64.b64encode(np.zeros(512, np.float16).tobytes()).decode()
+        for played in ('', 'The Eiffel Tower was built for the 1889 World’s Fair in Paris. ' * 8):
+            self.decide(SimpleNamespace(events=[{'vec': vec}], history=[], played=played,
+                                        tools_ctx=[], available_tools=None))
+        torch.cuda.synchronize()
+        return round((time.time() - t0) * 1000)
 
     @staticmethod
     def _importable(name):

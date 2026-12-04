@@ -15,6 +15,10 @@ export AIDEN_MIMI=${AIDEN_MIMI:-$MIMI}
 export AIDEN_MOSHI_SRC=${AIDEN_MOSHI_SRC:-"$CODE/vendor/personaplex"}
 export PYTHONPATH="$CODE:$CODE/stage1:$CODE/duplex"
 export AIDEN_VOICE_PYTHON=${AIDEN_VOICE_PYTHON:-"$ROOT/.venv-voice/bin/python"}
+# flash-linear-attention compiles Triton kernels on first use; keep them next to the repo
+# (persistent on RunPod's /workspace) instead of ~/.triton, which a pod restart wipes.
+export TRITON_CACHE_DIR=${TRITON_CACHE_DIR:-"$ROOT/.cache/triton"}
+mkdir -p "$TRITON_CACHE_DIR"
 
 # Open by default: anyone who can reach HOST:PORT gets the page.
 # Set ACCESS_CODE_FILE=/path/to/code to require a code (the file is created with a

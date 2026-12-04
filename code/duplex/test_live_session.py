@@ -299,14 +299,17 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         r = c.reply = Reply(1, 'old request')
         r.playing.add(1)
         mic = c.mic = MicTurn(time.monotonic(), r)
-        await c.floor(mic, b'\x00\x00', confirmed=True)
-        self.assertIs(c.reply, r)
+        await c.floor(mic, b'\x00\x00', confirmed=False)   # 0.2 s: prosody only
+        await mic.prosody_job
         self.assertTrue(out[-1]['provisional'])
+        await c.floor(mic, b'\x00\x00', confirmed=True)    # YIELD + backchannel: keep talking
+        self.assertIs(c.reply, r)
         await c.floor(mic, b'\x00\x00', confirmed=True)
         self.assertIsNone(c.reply)
         self.assertTrue(any(event['type'] == 'cancel' for event in out))
 
-    def overlap(self, prosody, transcripts, chunks=('The tower is three hundred metres tall.',)):
+    def overlap(self, prosody, transcripts, chunks=('The tower is three hundred metres tall.',),
+                decide_s=0.0):
         out = []
 
         async def send(data):
@@ -317,7 +320,10 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         async def worker(payload):
             return {'vec': 'fixture'} if payload['op'] == 'onset' else {'text': next(texts)}
 
-        brain = SimpleNamespace(decide=lambda _: (prosody, 0))
+        def decide(_):
+            time.sleep(decide_s)
+            return prosody, 0
+        brain = SimpleNamespace(decide=decide)
         c = Connection(SimpleNamespace(input=SimpleNamespace(call=worker), brain=brain),
                        SimpleNamespace(closed=False, send_json=send))
         r = c.reply = Reply(1, 'old request')
@@ -328,17 +334,39 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_clear_transcript_stops_without_yield_prosody(self):
         c, r, mic, out = self.overlap('<|respond|>', ['Wait, actually, tell me about Rome'])
+        await c.floor(mic, b'\x00\x00', confirmed=False)
+        await mic.prosody_job
         await c.floor(mic, b'\x00\x00', confirmed=True)
         self.assertIsNone(c.reply)
         self.assertTrue(r.cancelled.is_set())
         self.assertEqual([e['source'] for e in out if e['type'] == 'floor'],
                          ['prosody', 'confirmed interruption'])
 
+    async def test_slow_prosody_never_delays_a_clear_stop(self):
+        """v2 run: a decide() stalled by first-use kernel compilation blocked every later
+        check, so the fast path never ran and barge-in took 3.0 s via the endpoint."""
+        c, r, mic, out = self.overlap('<|respond|>', ['Wait,'], decide_s=1.0)
+        await c.floor(mic, b'\x00\x00', confirmed=False)    # 0.2 s check: stuck in decide()
+        t0 = time.monotonic()
+        await c.floor(mic, b'\x00\x00', confirmed=True)     # 0.4 s check: "Wait,"
+        self.assertIsNone(c.reply)
+        self.assertLess(time.monotonic() - t0, 0.3)
+        await mic.prosody_job
+
     async def test_continue_prosody_and_comment_keeps_talking(self):
         c, r, mic, out = self.overlap('<|continue|>', ['That is interesting'])
+        await c.floor(mic, b'\x00\x00', confirmed=False)
+        await mic.prosody_job
         await c.floor(mic, b'\x00\x00', confirmed=True)
         self.assertIs(c.reply, r)
         self.assertFalse(any(e['type'] == 'cancel' for e in out))
+
+    async def test_short_comment_before_prosody_arrives_keeps_talking(self):
+        c, r, mic, out = self.overlap('<|respond|>', ['That is interesting'], decide_s=0.3)
+        await c.floor(mic, b'\x00\x00', confirmed=False)
+        await c.floor(mic, b'\x00\x00', confirmed=True)
+        self.assertIs(c.reply, r)
+        await mic.prosody_job
 
     async def test_echo_of_own_words_never_stops_fast_path(self):
         c, r, mic, out = self.overlap('<|yield|>', ['three hundred metres tall'])
@@ -348,6 +376,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
     async def test_prosody_only_check_reads_no_transcript(self):
         c, r, mic, out = self.overlap('<|yield|>', [])   # next(texts) would raise
         await c.floor(mic, b'\x00\x00', confirmed=False)
+        await mic.prosody_job
         self.assertIs(c.reply, r)
         self.assertEqual(mic.prosody_control, '<|yield|>')
 

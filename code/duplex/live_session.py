@@ -155,6 +155,8 @@ def should_interrupt(text, control=None):
         return True
     if control == '<|continue|>':
         return words >= 6
+    if control is None:          # prosody not in yet: a little stricter than respond/hold
+        return words >= 4
     return words >= 3
 
 
@@ -426,6 +428,7 @@ class MicTurn:
     prosody_control: str | None = None
     checks: int = 0
     floor_job: asyncio.Task | None = None
+    prosody_job: asyncio.Task | None = None
 
 
 class Connection:
@@ -749,43 +752,50 @@ class Connection:
             self.endpoint()
 
     async def floor(self, mic, pcm, confirmed, text_pcm=None):
-        """Overlap check: prosody decision and (if `confirmed`) a partial transcript.
+        """Overlap check: a prosody decision and (if `confirmed`) a partial transcript.
 
-        The two run concurrently: the thinker evaluates prosody while Whisper reads the
-        words. A transcript that clearly takes the floor stops Aiden without waiting for
-        the speaker to finish (see should_interrupt); echo of his own words never does.
+        Prosody runs as its own task (one at a time) and never holds up the transcript:
+        a slow thinker decision (GPU lock, kernel compile) used to block every later
+        check, so a clear "Wait, ..." waited for the 560 ms endpoint. The transcript
+        decision uses the latest prosody result available. Echo never stops Aiden.
         """
         r = mic.overlap
         if not r or self.mic is not mic or self.reply is not r:
             return
-
-        async def prosody():
-            v = (await self.demo.input.call(audio_payload(pcm, 'onset')))['vec']
-            if not v or self.mic is not mic or self.reply is not r:
-                return None
-            ctrl, _ = await asyncio.to_thread(self.demo.brain.decide,
-                                              Prompt([{'vec': v}], played=r.played))
-            return ctrl
-
-        async def transcript():
-            if not confirmed:
-                return None
-            res = await self.demo.input.call(audio_payload(text_pcm or pcm, 'partial'))
-            return res.get('text', '')
-
-        ctrl, text = await asyncio.gather(prosody(), transcript())
+        if not mic.prosody_job or mic.prosody_job.done():
+            mic.prosody_job = self.spawn(self.prosody(mic, r, pcm))
+        if not confirmed:
+            return
+        t0 = time.monotonic()
+        res = await self.demo.input.call(audio_payload(text_pcm or pcm, 'partial'))
+        text = res.get('text', '')
         if self.mic is not mic or self.reply is not r:
             return
-        if ctrl and ctrl != mic.prosody_control:
-            mic.prosody_control = ctrl
-            await self.send('floor', control=ctrl, source='prosody', provisional=True,
-                            epoch=r.epoch, ms=round((time.monotonic()-mic.onset_at)*1000))
-        if (text and should_interrupt(text, ctrl or mic.prosody_control)
-                and not self._looks_like_echo(text, r)):
+        stop = bool(text) and should_interrupt(text, mic.prosody_control) \
+            and not self._looks_like_echo(text, r)
+        print(f'[floor {r.epoch}] partial={text!r} prosody={mic.prosody_control} '
+              f'asr={(time.monotonic() - t0) * 1000:.0f}ms '
+              f'onset+{(time.monotonic() - mic.onset_at) * 1000:.0f}ms stop={stop}', flush=True)
+        if stop:
             await self.send('floor', control='<|yield|>', source='confirmed interruption',
-                            text=text, prosody_control=ctrl or mic.prosody_control,
+                            text=text, prosody_control=mic.prosody_control,
                             epoch=r.epoch, ms=round((time.monotonic()-mic.onset_at)*1000))
             await self.cancel('voice interruption')
+
+    async def prosody(self, mic, r, pcm):
+        """Onset prosody -> thinker floor decision; reported as a provisional event."""
+        t0 = time.monotonic()
+        v = (await self.demo.input.call(audio_payload(pcm, 'onset')))['vec']
+        if not v or self.mic is not mic or self.reply is not r:
+            return
+        ctrl, _ = await asyncio.to_thread(self.demo.brain.decide,
+                                          Prompt([{'vec': v}], played=r.played))
+        print(f'[floor {r.epoch}] prosody={ctrl} {(time.monotonic() - t0) * 1000:.0f}ms', flush=True)
+        if self.mic is not mic or self.reply is not r or ctrl == mic.prosody_control:
+            return
+        mic.prosody_control = ctrl
+        await self.send('floor', control=ctrl, source='prosody', provisional=True,
+                        epoch=r.epoch, ms=round((time.monotonic()-mic.onset_at)*1000))
 
     def endpoint(self):
         pcm, mic, voice = bytes(self.pcm), self.mic, self.voiced
