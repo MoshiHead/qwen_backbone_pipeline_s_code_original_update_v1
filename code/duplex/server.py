@@ -363,6 +363,7 @@ class Voice:
         self.next_id = 1
         self.lock = asyncio.Lock()
         self.ready = asyncio.Event()
+        self.info = {}   # the worker's ready message (warm-up time, tts_fast mode)
         # Only the TTS worker aborts in-flight work; a stale clause used to keep the
         # GPU busy for seconds after a barge-in and delay the next reply's audio.
         self.cancellable = lane == 'tts'
@@ -396,6 +397,7 @@ class Voice:
             except ValueError:
                 continue
             if msg.get('ready'):
+                self.info = msg
                 self.ready.set()
                 print('VOICE_READY', msg, flush=True)
                 continue

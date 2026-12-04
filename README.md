@@ -155,6 +155,12 @@ Changes in this tree (the table above predates them; re-measure with
 | Barge-in | A filler-only fragment ("Wait, actually,") ended by a pause stops Aiden but is joined with the continuation instead of being answered | — |
 | Browser | Up to 3 clauses synthesised ahead of playback | `AIDEN_TTS_AHEAD=3` |
 
+The browser page is a debug console: live latency tiles graded against the targets
+(first audio, ASR, prefill, TTFT, ms/token, TTS RTF, barge-in stop, playback gaps), a mic
+level meter with the server's VAD threshold, a per-turn table (click a row to filter its
+events), a filterable event log including every barge-in partial transcript (`probe`),
+and **export** to download everything as JSON for a bug report. `Debug` hides the panel.
+
 Existing installs: `.venv-thinker/bin/pip install -c <(echo torch==2.8.0) flash-linear-attention`.
 Logs: `BRAIN_READY` shows `fla`, `lora`, `logits_to_keep`; `VOICE_READY` shows `tts_fast`;
 each turn prints `[thinker] … decode_p50=…ms/tok` and `[speak …] rtf=…`.

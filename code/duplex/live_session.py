@@ -688,7 +688,7 @@ class Connection:
                 else:
                     await self.send('audio', epoch=r.epoch, seq=seq, text=text,
                                     b64=audio['audio_b64'], ms=result.get('ms'),
-                                    dur=audio.get('dur'))
+                                    dur=audio.get('dur'), rtf=result.get('rtf'))
             print(f'[speak {r.epoch}] batch={len(batch)} tts={result.get("ms")}ms '
                   f'rtf={result.get("rtf")} words={sum(len(t.split()) for t in batch)}', flush=True)
         if self.demo.avatar:
@@ -793,6 +793,9 @@ class Connection:
         print(f'[floor {r.epoch}] partial={text!r} prosody={mic.prosody_control} '
               f'asr={(time.monotonic() - t0) * 1000:.0f}ms '
               f'onset+{(time.monotonic() - mic.onset_at) * 1000:.0f}ms stop={stop}', flush=True)
+        await self.send('probe', epoch=r.epoch, text=text, prosody=mic.prosody_control,
+                        asr_ms=round((time.monotonic() - t0) * 1000),
+                        ms=round((time.monotonic() - mic.onset_at) * 1000), stop=stop)
         if stop:
             await self.send('floor', control='<|yield|>', source='confirmed interruption',
                             text=text, prosody_control=mic.prosody_control,
@@ -1006,6 +1009,15 @@ class Demo:
         try:
             await ws.prepare(request)
             await conn.send('state', state='listening')
+            # Build facts for the page's debug panel (no paths or keys).
+            brain = getattr(self, 'brain', None)
+            await conn.send('hello', brain=dict(getattr(brain, 'info', {}) or {},
+                                                warm_ms=getattr(brain, 'warm_ms', None)),
+                            tts=dict(getattr(getattr(self, 'tts', None), 'info', {}) or {}),
+                            asr=dict(getattr(getattr(self, 'input', None), 'info', {}) or {}),
+                            avatar=bool(self.avatar), web_search=bool(self.web_search),
+                            config={'lead_words': LEAD_WORDS, 'tts_ahead': AHEAD_CLAUSES,
+                                    'thinker_yield': THINKER_YIELD})
             async for msg in ws:
                 if msg.type == WSMsgType.BINARY:
                     conn.pcm_frame(msg.data)
