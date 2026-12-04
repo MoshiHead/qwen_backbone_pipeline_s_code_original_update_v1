@@ -1,2 +1,165 @@
-# qwen_backbone_pipeline_s_code_original_update_v1
-update qwen_backbone_pipeline_s_code_original repo code
+---
+license: other
+language:
+- en
+library_name: transformers
+pipeline_tag: text-generation
+tags:
+- speech
+- duplex
+- voice-assistant
+- streaming
+- tool-calling
+- qwen
+- text-to-speech
+---
+
+# Aiden — streaming duplex voice assistant (Qwen3.5-4B + 6-way floor control)
+
+A research/demo voice assistant that runs on one RTX 5090. It streams a full-duplex
+conversation: continuous listening, backchannel handling, real barge-in, native tool
+calling (Tavily web search, weather/calculator/local-docs demos), and a Qwen3-TTS
+"Aiden" voice.
+
+The interesting part is not the LLM — it is the **duplex layer**: a 6-way control
+head (`respond / wait / continue / yield / hold / stale`) trained on prosody plus
+text, read at decision points, wired into a controller that keeps listening while it
+speaks.
+
+No avatar weights or avatar code are included in this repository.
+
+## Hardware
+
+| | |
+| --- | --- |
+| GPU | RTX 5090 (32 GB) tested; ~17 GB used at runtime |
+| CPU/RAM | any modern x86-64, ≥32 GB RAM |
+| OS | Linux, Python 3.12 |
+| Disk | ~25 GB (repo 9 GB + downloaded TTS/ASR/Mimi ~5 GB + venvs) |
+
+## Quick start
+
+```bash
+# 1. get the repo (weights included via git-lfs)
+git lfs install
+git clone https://huggingface.co/sadmN/aiden-duplex
+cd aiden-duplex
+
+# 2. two virtualenvs (thinker: transformers 5.x, voice: TTS/ASR/Mimi)
+bash scripts/install_env.sh
+
+# 3. external models (Qwen3-TTS, faster-whisper, Mimi) from public HF repos
+bash scripts/download_checkpoints.sh
+
+# 4. run
+bash scripts/run_server.sh
+# prints: Aiden on http://127.0.0.1:8998
+```
+
+Open `http://127.0.0.1:8998` and click **Enable mic**. There is no login: the
+demo binds to loopback, so only this machine can reach it.
+
+To require a code anyway (for example before exposing the port):
+
+```bash
+ACCESS_CODE_FILE=/path/to/code bash scripts/run_server.sh
+```
+
+The file is created with a random 24-character code if it does not exist.
+
+### Expose it
+
+```bash
+HOST=0.0.0.0 PUBLIC_ORIGIN=https://<your-proxy-host> bash scripts/run_server.sh
+```
+
+`--public-origin` is enforced: the server rejects requests whose `Origin` does not
+match. Public mode does not add authentication by itself: combine it with
+`ACCESS_CODE_FILE` unless the proxy URL is itself private.
+
+### Optional: web search
+
+```bash
+TAVILY_KEY_FILE=/path/to/tavily_key bash scripts/run_server.sh
+# or simply drop a file named tavily_key next to run.sh
+```
+
+Without a key the search tool is simply not offered.
+
+### Headless check
+
+```bash
+bash scripts/smoke_test.sh     # one text turn must print a reply
+```
+
+## What it does
+
+| Behaviour | How |
+| --- | --- |
+| Continuous listening | mic frames always ingested; never muted during speech |
+| Backchannel | prosody proposal + acknowledgment lexicon ("OK, OK", "mm-hm") → `continue`, kept out of chat history |
+| Barge-in | prosody `yield` proposal + transcript confirmation → cancels the reply epoch |
+| Tools | native Qwen XML calls, parsed atomically (never partially executed) |
+| Web search | Tavily; results are data, sanitised, and never instructions |
+| Tool waits | `HOLD` state with the mic live; result appended to the same turn (no re-ask) |
+| Corrections | ledger + epoch cancellation; a correction replaces the old detail |
+| Voice | Qwen3-TTS 1.7B CustomVoice ("Aiden"), streamed per clause |
+
+## Repository layout
+
+```
+code/duplex/        server.py, live_session.py, voice_worker.py,
+                    tavily_search.py, avatar_sink.py, page.html, tests
+code/stage1/        model loading, data contract, training heads (for reference)
+code/build_stage1_examples.py   tool schemas
+code/vendor/personaplex/moshi   Mimi loader source (vendored)
+checkpoints/stage2_final.pt     Aiden thinker (LoRA + projector + heads)
+models/qwen3.5-4b/              frozen base model
+prompts.json                    the exact system prompt + tool schema used in training
+scripts/install_env.sh          create the two venvs (pinned versions)
+scripts/download_checkpoints.sh Qwen3-TTS, faster-whisper, Mimi
+scripts/run_server.sh           start the server (loopback by default)
+scripts/smoke_test.sh           headless one-turn check
+```
+
+## Measured latency (RTX 5090)
+
+| Stage | Value |
+| --- | --- |
+| Thinker prefill | 100–111 ms (600–720 token prompt) |
+| Thinker decode | 39–41 ms/token, TTFT 40–110 ms |
+| TTS per clause | 1.2–2.5 s (≈1× real time) |
+| First audio | ~1.5–2.5 s after a turn |
+
+**TTS is the bottleneck.** Qwen-TTS synthesises at roughly real time, so first audio
+tracks the first clause's length. Mitigations (short lead clause, warm start,
+200 ms browser buffer) are in place; the structural fix is a streaming talker that
+emits audio from the thinker's own hidden states, which is future work.
+
+## Validation
+
+| Gate | Result |
+| --- | --- |
+| control accuracy (2,739 held-out decisions) | 0.9982 |
+| tools exact (free decode, 128-token cap) | 120/152 |
+| first-request tool invocation | 68/69 |
+| onset floor | continue 225/225, yield 156/157 |
+| human quiet windows | 376/376 |
+| human hesitation waits | 120/120 |
+| retention (tools/intelligence) | call rate 1.0, 0 false calls, 0 loops |
+
+## Limits
+
+- Energy-based VAD (560 ms endpoint), no neural VAD, no server-side AEC. Use
+  headphones; a browser AEC plus an "own-speech echo" guard is the fallback.
+- The `wait` head and activity head are trained and validated but not yet wired into
+  the live controller.
+- Weather and local-docs tools are mocked; only Tavily is real.
+- English-only TTS voice; research-grade, not a product SLA.
+
+## Licensing
+
+- This repository's code: MIT.
+- `models/qwen3.5-4b`: follows the upstream Qwen licence.
+- Qwen3-TTS, faster-whisper (MIT) and Mimi are downloaded separately from their
+  public repositories and keep their own licences.
