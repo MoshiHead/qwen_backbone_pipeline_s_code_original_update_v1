@@ -447,6 +447,43 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         # checks at 0.2 ... 1.2 s; the transcript is read from 0.4 s on
         self.assertEqual(jobs, [False, True, True, True, True, True])
 
+    def test_short_interruption_is_read_at_the_pause(self):
+        """v3 run: 'Wait.' (<0.4 s of voice) got only a prosody check, so the stop came
+        from the 560 ms endpoint (1.1 s). The transcript is now read at a 0.25 s pause."""
+        jobs = []
+        finished = SimpleNamespace(done=lambda: True)
+
+        def spawn(coro):
+            jobs.append(coro.cr_frame.f_locals.get('confirmed'))
+            coro.close()
+            return finished
+
+        def run(voiced_frames, quiet_frames, overlap=True):
+            jobs.clear()
+            c = Connection(SimpleNamespace(), SimpleNamespace(closed=False))
+            c.spawn = spawn
+            r = Reply(1, 'old')
+            r.chunks = {1: 'x'}
+            c.reply = r if overlap else None
+            loud, quiet = b'\x00\x40' * 512, b'\x00\x00' * 512
+            for _ in range(voiced_frames):
+                c.pcm_frame(loud)
+            for _ in range(quiet_frames):
+                c.pcm_frame(quiet)
+            return list(jobs), c
+
+        jobs_, c = run(10, 9)     # 0.32 s "Wait." then 0.29 s pause
+        self.assertEqual(jobs_, [False, True])            # prosody at 0.2 s, read at pause
+        self.assertIsNotNone(c.mic)                       # before the 560 ms endpoint
+        jobs_, _ = run(10, 17)    # a longer pause still reads only once
+        self.assertEqual(jobs_, [False, True])
+        jobs_, _ = run(2, 9)      # a 64 ms click is not speech
+        self.assertEqual(jobs_, [])
+        jobs_, _ = run(10, 9, overlap=False)   # Aiden silent: the normal path only
+        self.assertEqual(jobs_, [])
+        jobs_, _ = run(15, 9)     # 0.48 s: already read at 0.4 s, nothing new at the pause
+        self.assertEqual(jobs_, [False, True])
+
 
 if __name__ == '__main__':
     unittest.main()

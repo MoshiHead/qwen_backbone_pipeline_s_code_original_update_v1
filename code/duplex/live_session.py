@@ -48,6 +48,10 @@ THINKER_YIELD = int(os.environ.get('AIDEN_THINKER_YIELD', '2'))
 # Barge-in: overlap checks every FLOOR_STEP voiced samples (0.2 s), up to FLOOR_CHECKS;
 # a transcript is read from TRANSCRIPT_FROM voiced samples (0.4 s) on.
 FLOOR_STEP, FLOOR_CHECKS, TRANSCRIPT_FROM = 3200, 8, 6400
+# A short interruption ("Wait." + pause) has under 0.4 s of voice, so the checks above
+# never read it and Aiden stopped only at the 560 ms endpoint. During an overlap, a
+# PAUSE_READ pause after >= PAUSE_MIN_VOICE of new voice reads the transcript early.
+PAUSE_READ, PAUSE_MIN_VOICE = int(.25 * RATE), int(.11 * RATE)
 ACK_WORD = r'(?:ok(?:ay)?|(?:m+\s*h+m+|m{2,})|uh\s*huh|yeah|yep|yup|right|sure|thanks|thank you|got it|I see)'
 BACKCHANNEL = re.compile(rf'{ACK_WORD}(?:\s+{ACK_WORD})*', re.I)
 STOP_REQUEST = re.compile(r'(?:stop|wait|hold on|one second|just a second)', re.I)
@@ -429,6 +433,7 @@ class MicTurn:
     checks: int = 0
     floor_job: asyncio.Task | None = None
     prosody_job: asyncio.Task | None = None
+    read_voiced: int = 0    # voiced samples covered by the last transcript read
 
 
 class Connection:
@@ -746,8 +751,20 @@ class Connection:
             pcm = bytes(self.pcm)
             read = self.voiced >= TRANSCRIPT_FROM
             # Prosody keeps the trained 0.8 s onset window; the transcript gets up to 3 s.
+            if read:
+                mic.read_voiced = self.voiced
             mic.floor_job = self.spawn(self.floor(mic, pcm[-25600:], read,
                                                   pcm[-96000:] if read else None))
+        elif (not voiced and mic.overlap and self.reply is mic.overlap
+              and self.quiet >= PAUSE_READ and self.voiced >= PAUSE_MIN_VOICE
+              and self.voiced - mic.read_voiced >= PAUSE_MIN_VOICE
+              and (not mic.floor_job or mic.floor_job.done())):
+            # Pause after new speech: read it now instead of at the endpoint. The
+            # endpoint transcribes the same audio ~0.3 s later anyway, so this adds no
+            # new way to stop Aiden; it only stops him sooner.
+            mic.read_voiced = self.voiced
+            pcm = bytes(self.pcm)
+            mic.floor_job = self.spawn(self.floor(mic, pcm[-25600:], True, pcm[-96000:]))
         if self.quiet >= int(.56 * RATE) or len(self.pcm) >= 28 * RATE:
             self.endpoint()
 

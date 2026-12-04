@@ -151,6 +151,7 @@ Changes in this tree (the table above predates them; re-measure with
 | Thinker | Decoding pauses while TTS is busy and ≥2 clauses are queued | `AIDEN_THINKER_YIELD=2` (`0` = off) |
 | Thinker | flash-linear-attention installed for Qwen3.5's linear-attention layers | `AIDEN_FAST_KERNELS=1` at install; `AIDEN_DISABLE_FAST_KERNELS=1` at run time |
 | Barge-in | Overlap checks every 0.2 s of speech; a clear partial transcript stops Aiden without waiting for a prosody YIELD; echo and backchannels never do | — |
+| Barge-in | A short interruption ("Wait." + pause) is transcribed at a 0.25 s pause instead of the 560 ms endpoint | — |
 | Barge-in | A filler-only fragment ("Wait, actually,") ended by a pause stops Aiden but is joined with the continuation instead of being answered | — |
 | Browser | Up to 3 clauses synthesised ahead of playback | `AIDEN_TTS_AHEAD=3` |
 
