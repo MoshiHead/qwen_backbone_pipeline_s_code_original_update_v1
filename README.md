@@ -154,6 +154,9 @@ Changes in this tree (the table above predates them; re-measure with
 | Barge-in | A short interruption ("Wait." + pause) is transcribed at a 0.25 s pause instead of the 560 ms endpoint | — |
 | Barge-in | A filler-only fragment ("Wait, actually,") ended by a pause stops Aiden but is joined with the continuation instead of being answered | — |
 | Browser | Up to 3 clauses synthesised ahead of playback | `AIDEN_TTS_AHEAD=3` |
+| Web search | Live-data questions (exchange rates, prices, markets, scores, news, current office holders, "latest …") are searched without saying "search"; short follow-ups ("And in India?") repeat the search | — |
+| Web search | Live queries go to Tavily without question words and with today's date, using `advanced` depth (2 credits; others stay `basic`, 1 credit) | — |
+| Prompt | The trained prompt's fixed "Today is 2026-11-21" is replaced with the real date; the no-search prompt says when a changeable figure may be out of date | — |
 
 The browser page is a debug console: live latency tiles graded against the targets
 (first audio, ASR, prefill, TTFT, ms/token, TTS RTF, barge-in stop, playback gaps), a mic

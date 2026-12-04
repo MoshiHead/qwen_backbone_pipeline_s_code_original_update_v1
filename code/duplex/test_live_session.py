@@ -89,6 +89,58 @@ class ToolTests(unittest.TestCase):
                 self.assertEqual(tools_for_turn(tools, text), [WEB_SEARCH])
         self.assertEqual(requested_search('Now tell me about stocks.'), 'stocks')
 
+    def test_live_data_questions_route_to_the_web_tool(self):
+        """Regression: "What is the today's dollar rate in Bangladesh?" offered no tool, so
+        the no-tool prompt answered from memory with a stale rate (112.50 vs ~124.6)."""
+        tools = TOOLS + [DOCS, WEB_SEARCH]
+        for text in ("What is the today's dollar rate in Bangladesh?", 'How much is 1 dollar in taka?',
+                     'how much is a dollar in taka', 'USD to BDT', 'convert 100 euros to taka',
+                     "what's the price of gold today", 'bitcoin price',
+                     'Who is the current president of the United States?', "What's the latest iPhone?",
+                     "what's in the news today", 'Who won the match yesterday?',
+                     'What is the score of the Bangladesh cricket match?',
+                     "What's the current inflation rate in Bangladesh?",
+                     'What is the petrol price in Dhaka now?'):
+            with self.subTest(text=text):
+                self.assertTrue(requested_search(text))
+                self.assertEqual(tools_for_turn(tools, text), [WEB_SEARCH])
+
+    def test_ordinary_questions_are_not_live(self):
+        for text in ('What is the capital of Bangladesh?', 'How are you today?',
+                     'What should I cook today?', 'What day is it today?', "What's the date today?",
+                     'Tell me about the history of the dollar', 'How many pounds in a kilogram?',
+                     "Let's try something new today", 'Explain game theory', 'Where do you live now?',
+                     'Who was the first president of the United States?', 'What time is it?',
+                     'My score in the exam was 80', 'Do not search for its current price'):
+            with self.subTest(text=text):
+                self.assertIsNone(requested_search(text))
+        tools = TOOLS + [DOCS, WEB_SEARCH]
+        self.assertEqual(tools_for_turn(tools, "What's the weather today in Dhaka?"), TOOLS)
+
+    def test_live_follow_up_repeats_the_search(self):
+        history = [{'role': 'user', 'content': "What is the today's dollar rate in Bangladesh?"},
+                   {'role': 'assistant', 'content': 'About 124.6 taka.'}]
+        self.assertEqual(requested_search('And in India?', history),
+                         'in India — topic: dollar rate in Bangladesh')
+        self.assertIsNone(requested_search('Thanks!', history))
+        self.assertIsNone(requested_search('Tell me a joke', history))
+
+    def test_live_query_has_no_scaffolding_and_an_explicit_date(self):
+        from datetime import date
+        from live_session import live_query
+        day = date(2026, 12, 5)
+        self.assertEqual(live_query("What is the today's dollar rate in Bangladesh", day),
+                         'dollar rate in Bangladesh 5 December 2026')
+        self.assertEqual(live_query('Who won the match yesterday', day),
+                         'Who won the match yesterday 5 December 2026')
+
+    def test_live_searches_use_the_deeper_tavily_mode(self):
+        from live_session import needs_live_data
+        from tavily_search import TavilySearch
+        search = TavilySearch('k', live=needs_live_data)
+        self.assertTrue(search.live('dollar rate in Bangladesh 5 December 2026'))
+        self.assertFalse(search.live('Python pathlib docs'))
+
     def test_search_meta_phrases_are_not_requests(self):
         for text in ('search results are broken', 'the search history is long',
                      'I searched for it yesterday', 'my search bar is missing'):

@@ -21,16 +21,22 @@ def plain(value, length):
 
 
 class TavilySearch:
-    def __init__(self, key):
+    def __init__(self, key, live=None):
         self.key = key
+        # live(query) -> True for prices, rates, scores, news: those get the deeper search
+        # and answer (2 credits instead of 1), since a stale figure is the failure mode.
+        self.live = live
 
     async def __call__(self, query):
         query = plain(query, 256)
         failure = {'source': 'tavily', 'query': query, 'status': 'error'}
+        live = bool(self.live and self.live(query))
         try:
             timeout = aiohttp.ClientTimeout(total=12, connect=4)
-            payload = {'query': query, 'max_results': 3, 'search_depth': 'basic',
-                       'include_answer': 'basic', 'include_raw_content': False}
+            payload = {'query': query, 'max_results': 3,
+                       'search_depth': 'advanced' if live else 'basic',
+                       'include_answer': 'advanced' if live else 'basic',
+                       'include_raw_content': False}
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.post('https://api.tavily.com/search', json=payload,
                                         headers={'Authorization': f'Bearer {self.key}'},
@@ -58,4 +64,4 @@ class TavilySearch:
         if not results:
             return dict(failure, status='no_match', reason='No usable sources returned')
         return {'source': 'tavily', 'query': query, 'status': 'ok',
-                'answer': plain(data.get('answer'), 520), 'results': results}
+                'answer': plain(data.get('answer'), 700 if live else 520), 'results': results}

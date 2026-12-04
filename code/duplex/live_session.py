@@ -18,6 +18,7 @@ import threading
 import time
 import wave
 from collections import deque
+from datetime import datetime
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
@@ -111,6 +112,65 @@ FRESH_INFO = re.compile(r'\b(?:latest (?:news|updates?|price|version)|current (?
 REFERENCE = re.compile(r'\b(?:it|that|this|there|its|their|the same|both)\b', re.I)
 NO_WEB = re.compile(r"\b(?:(?:do not|don['’]t|no)\s+(?:new\s+)?(?:search|look up|use the web)|"
                     r'without (?:searching|looking it up))\b', re.I)
+
+# ---- Live data -----------------------------------------------------------------------
+# Regression: "What is the today's dollar rate in Bangladesh?" matched none of the fresh
+# phrases above, so no tool was offered and the no-tool prompt ("speak as if you simply
+# know") produced a confident, months-old rate. A question about something that changes
+# by the hour or day (rates, prices, markets, scores, news, office holders) is searched.
+CURRENCY = (r'(?:dollars?|usd|us\$|euros?|eur|pounds?(?:\s+sterling)?|gbp|yen|jpy|yuan|rmb|cny|'
+            r'taka|bdt|rupees?|inr|pkr|lkr|npr|riyals?|sar|dirhams?|aed|ringgits?|myr|'
+            r'francs?|chf|rubles?|roubles?|lira|krw|pesos?|baht|thb|dinars?|kwd|'
+            r'cad|aud|sgd|hkd|bitcoins?|btc|ethereum|eth|usdt)')
+AMOUNT = r'(?:an?|one|\d[\d,.]*)\s*'
+# Always live, no time word needed: exchange rates, conversions, commodity/crypto prices,
+# headlines, results of contests.
+LIVE_ALWAYS = re.compile(
+    rf'\b(?:(?:exchange|conversion|forex|currency)\s+rates?|{CURRENCY}\s+(?:exchange\s+)?rates?|'
+    rf'rates?\s+(?:of|for)\s+(?:the\s+|one\s+)?{CURRENCY}|'
+    rf'{AMOUNT}{CURRENCY}\s+(?:to|in|into|equals?)\s+{CURRENCY}|'
+    rf'{CURRENCY}\s+(?:to|vs\.?|versus|against)\s+{CURRENCY}|'
+    rf'(?:convert|conversion\s+of)\s+(?:{AMOUNT})?{CURRENCY}|'
+    r'(?:bitcoin|btc|ethereum|crypto(?:currency)?|gold|silver|oil|crude|petrol|diesel|fuel|gas|'
+    r'share|stock|market)\s+(?:prices?|rates?|values?)|'
+    r'headlines?|breaking\s+news|who\s+(?:won|is\s+winning|is\s+leading)|'
+    r'(?:live|final)\s+scores?|(?<!my )(?<!our )(?<!your )(?<!his )(?<!her )'
+    r'scores?\s+(?:of|in|for)\s+(?:the|today|yesterday|last)|'
+    r"what(?:['’]s|\s+is)\s+the\s+score)\b", re.I)
+# A time word plus a changeable topic: "today's price", "current president", "news now".
+LIVE_TIME = re.compile(
+    r"\b(?:today(?:['’]s)?|tonight(?:['’]s)?|right\s+now|currently|current|live|at\s+the\s+moment|"
+    r"this\s+(?:morning|afternoon|evening|week|month|year|season)(?:['’]s)?|yesterday(?:['’]s)?|"
+    r"recent(?:ly)?|latest|newest|up[-\s]to[-\s]date|so\s+far|as\s+of|nowadays|these\s+days)\b|"
+    r"\bnow\s*[?.!]*\s*$", re.I)
+LIVE_TOPIC = re.compile(
+    rf'\b(?:{CURRENCY}|rates?|prices?|costs?|value|worth|trading|quotes?|stocks?|shares?|markets?|'
+    r'index|indices|crypto\w*|gold|silver|oil|petrol|fuel|inflation|interest|gdp|unemployment|'
+    r'news|headlines?|updates?|events?|scores?|match(?:es)?|games?|results?|standings|'
+    r'fixtures?|tournament|league|cup|winners?|champions?|election|elections|polls?|votes?|'
+    r'president|prime\s+minister|minister|chancellor|king|queen|pope|ceo|leader|governor|mayor|'
+    r'release|version|model|iphone|android|ios|windows|traffic|flights?|box\s+office|trending|'
+    r'population|ranking|rankings|record|status|situation|happening)\b', re.I)
+# "latest"/"newest"/"breaking" are live on their own: "what's the latest iPhone".
+LIVE_STRONG = re.compile(r'\b(?:latest|newest|breaking|most\s+recent)\b', re.I)
+# Answered from the prompt's own date, not the web.
+DATE_QUESTION = re.compile(
+    r"\b(?:what(?:['’]s|\s+is)\s+(?:the\s+|today['’]s\s+)?(?:date|day|time)\b|"
+    r"what\s+(?:day|date|time)\s+is\s+it|what\s+year\s+is\s+it)", re.I)
+# "And in India?", "What about the euro?" after a live question repeat the search.
+LIVE_FOLLOWUP = re.compile(
+    r"^\s*(?:(?:ok(?:ay)?|so|and|now|also)[,.]?\s+)*"
+    r"(?:and|what\s+about|how\s+about|in|for|against|versus|vs\.?|same\s+for|now\s+for)\b", re.I)
+
+
+def needs_live_data(text):
+    """True for questions whose answer changes by the hour or day (rates, prices,
+    markets, scores, news, current office holders). Weather keeps its own tool."""
+    if not text or NO_WEB.search(text) or WEATHER.search(text) or DATE_QUESTION.search(text):
+        return False
+    if LIVE_ALWAYS.search(text) or LIVE_STRONG.search(text):
+        return True
+    return bool(LIVE_TIME.search(text) and LIVE_TOPIC.search(text))
 
 
 def utterance_text(text):
@@ -234,10 +294,17 @@ def requested_search(text, history=()):
             query = SEARCH_FILLER.sub('', rest).strip(' .,:?!')
             if query:
                 return clean_query(query)
-    if FRESH_EXTRA.search(text) or FRESH_INFO.search(text):
+    previous = next((m['content'] for m in reversed(history) if m['role'] == 'user'), '')
+    if FRESH_EXTRA.search(text) or FRESH_INFO.search(text) or needs_live_data(text):
         # "Now tell me about stocks." is a request for current facts but carries no
         # URL-shaped query, so it still needs the pronoun/topic resolution below.
         query = clean_query(text)
+    elif (previous and len(text.split()) <= 8 and not WEATHER.search(text)
+          and (LIVE_FOLLOWUP.match(text) or REFERENCE.search(text))
+          and needs_live_data(previous)):
+        # "And in India?" right after "today's dollar rate in Bangladesh": same live
+        # question, new detail. Without this the follow-up was answered from memory.
+        return f'{clean_query(text)} — topic: {live_head(clean_query(previous))[:115]}'[:256].strip()
     else:
         match = WEB_PREFIX.match(text)
         if not match:
@@ -249,6 +316,31 @@ def requested_search(text, history=()):
         if topic and not WEB_PREFIX.fullmatch(topic):
             query = f'{query} — topic: {clean_query(topic)[:115]}'
     return query[:256].strip() or None
+
+
+
+LIVE_QUERY_LEAD = re.compile(
+    r"^(?:(?:what|how\s+much|how\s+many)(?:['’]s|\s+is|\s+are|\s+was|"
+    r"\s+were|\s+does|\s+do)?\s+(?:the\s+|a\s+|an\s+)?|(?:can|could)\s+you\s+(?:tell\s+me|check|"
+    r"find)\s+(?:the\s+)?|tell\s+me\s+(?:the\s+)?|give\s+me\s+(?:the\s+)?|i\s+want\s+(?:the\s+)?)+", re.I)
+LIVE_QUERY_TIME = re.compile(r"\b(?:today(?:['’]s)?|right\s+now|currently|at\s+the\s+moment|now)\b\s*", re.I)
+
+
+def live_head(text):
+    """A live question without its scaffolding: "What is the today's dollar rate in
+    Bangladesh?" -> "dollar rate in Bangladesh"."""
+    original = text.strip(' .,:?!')
+    head = LIVE_QUERY_TIME.sub('', LIVE_QUERY_LEAD.sub('', original)).strip(' .,:?!')
+    return re.sub(r'^(?:the|a|an)\s+', '', head, flags=re.I) or original
+
+
+def live_query(query, today):
+    """Search-engine form of a live question: no scaffolding and an explicit date, so
+    a stale page from an earlier year does not rank first. "What is the today's dollar
+    rate in Bangladesh" -> "dollar rate in Bangladesh 5 December 2026".
+    """
+    head, sep, topic = query.partition(' — topic: ')
+    return f'{live_head(head)}{sep}{topic} {today.day} {today:%B %Y}'[:256].strip()
 
 
 def tools_for_turn(tools, text, history=()):
@@ -518,7 +610,10 @@ class Connection:
         available = tools_for_turn(self.demo.brain.tools, r.text, history)
         try:
             search_query = requested_search(r.text, history)
+            if search_query and (needs_live_data(r.text) or needs_live_data(search_query)):
+                search_query = live_query(search_query, datetime.now().astimezone().date())
             if search_query and any(t['function']['name'] == 'web_search' for t in available):
+                print(f'[search {r.epoch}] query={search_query!r}', flush=True)
                 call = {'type': 'function', 'function': {'name': 'web_search',
                                                          'arguments': {'query': search_query}}}
                 ack = 'I’ll check the web.'
